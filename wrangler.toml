@@ -1,0 +1,33 @@
+name = "alx-watch"
+main = "src/index.ts"
+compatibility_date = "2025-09-15"
+
+# --- Deploy steps fill these in ---
+# 1. `wrangler d1 create alx-watch-db`            -> paste database_id below
+# 2. `wrangler kv namespace create ALX_WATCH_KV`  -> paste id below (preview_id can be the same)
+# 3. `wrangler secret put INGEST_KEY`             -> shared key used by the optional scanner bot
+# 4. `wrangler secret put NTFY_TOPIC` (optional)  -> push notifications for critical events via ntfy.sh
+
+[[d1_databases]]
+binding = "DB"
+database_name = "alx-watch-db"
+database_id = "REPLACE_WITH_D1_ID"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "REPLACE_WITH_KV_ID"
+preview_id = "REPLACE_WITH_KV_ID"
+
+# Cron schedule (UTC):
+#   every 2 min  -> fast sources (VDOT 511 incidents, NWS alerts, helicopter watch)
+#   every 3 min  -> news RSS
+#   every 10 min -> traffic camera index refresh + cleanup/notifications
+[triggers]
+crons = ["*/2 * * * *", "*/3 * * * *", "*/10 * * * *"]
+
+[vars]
+# Public URL of the site (used in push notification links). Change if you add a custom domain.
+SITE_URL = "https://alx-watch.pages.dev"
+
+[observability]
+enabled = true

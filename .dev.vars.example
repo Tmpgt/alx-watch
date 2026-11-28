@@ -1,0 +1,4 @@
+# Local dev secrets (copy to .dev.vars for `wrangler dev`)
+# These are NOT deployed; use `wrangler secret put` for production.
+INGEST_KEY=dev-ingest-key-change-me
+NTFY_TOPIC=

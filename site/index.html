@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>ALX Watch - What's happening in Alexandria, VA</title>
+  <meta name="description" content="Live incidents, traffic, weather, fire/EMS dispatch and local news for Alexandria, Virginia - pulled together from public sources." />
+  <meta name="theme-color" content="#0b0e14" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23e8442e'/%3E%3Ccircle cx='32' cy='32' r='14' fill='%23ffd166'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="vendor/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>ALX Watch</h1>
+        <p>What's happening in Alexandria, VA</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="live-dot" class="live-dot off" title="Live feed status"></span>
+      <span id="last-update" class="last-update">connecting…</span>
+      <button id="report-btn" class="btn btn-accent">📣 Report what you see</button>
+    </div>
+  </header>
+
+  <div id="critical-banner" class="critical-banner hidden" role="alert">
+    <div class="critical-inner">
+      <span class="critical-tag">⚠ ACTIVE</span>
+      <div id="critical-list"></div>
+      <button id="critical-close" aria-label="Dismiss">✕</button>
+    </div>
+  </div>
+
+  <main id="layout">
+    <section id="map-wrap">
+      <div id="map" aria-label="Incident map of Alexandria"></div>
+      <div id="map-overlay">
+        <div id="map-legend">
+          <span class="lg-item"><i class="lg-dot sev-critical"></i>Critical</span>
+          <span class="lg-item"><i class="lg-dot sev-high"></i>High</span>
+          <span class="lg-item"><i class="lg-dot sev-moderate"></i>Moderate</span>
+          <span class="lg-item"><i class="lg-dot sev-low"></i>Low</span>
+        </div>
+        <div id="map-attrib" class="attribution">
+          © OpenStreetMap · © CARTO
+        </div>
+      </div>
+    </section>
+
+    <aside id="sidebar">
+      <div id="filters">
+        <div id="category-chips" class="chips" role="group" aria-label="Category filters">
+          <button class="chip active" data-cat="all">All</button>
+          <button class="chip" data-cat="fire">🔥 Fire/EMS</button>
+          <button class="chip" data-cat="police">🚓 Police</button>
+          <button class="chip" data-cat="traffic">🚗 Traffic</button>
+          <button class="chip" data-cat="weather">🌦 Weather</button>
+          <button class="chip" data-cat="air">🚁 Air</button>
+          <button class="chip" data-cat="news">📰 News</button>
+          <button class="chip" data-cat="community">📣 Reports</button>
+        </div>
+        <div id="time-chips" class="chips" role="group" aria-label="Time range">
+          <button class="chip active" data-min="1800">30 min</button>
+          <button class="chip" data-min="7200">2 h</button>
+          <button class="chip" data-min="21600">6 h</button>
+          <button class="chip" data-min="86400">24 h</button>
+          <button class="chip" data-min="259200">3 d</button>
+        </div>
+        <input id="search" type="search" placeholder="Search street, keyword…" autocomplete="off" />
+      </div>
+
+      <div id="event-list" aria-live="polite"></div>
+      <div id="empty-state" class="hidden">
+        <p>Nothing here yet — try a wider time range.</p>
+      </div>
+
+      <footer id="sidebar-footer">
+        <p>Data from VDOT 511, National Weather Service, local news, public ADS-B feeds, PulsePoint and OpenMHz scanner audio (community-sourced). Delays and gaps happen — always call 911 in an emergency.</p>
+        <p>Built for neighbors. No accounts, no tracking, no personal data stored.</p>
+      </footer>
+    </aside>
+  </main>
+
+  <div id="report-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="report-title">
+    <div class="modal-card">
+      <h2 id="report-title">📣 What did you see?</h2>
+      <p class="modal-sub">Hear sirens? See fire trucks? Help your neighbors know what's going on. Be specific but please don't share anyone's private info.</p>
+      <form id="report-form">
+        <textarea id="report-text" rows="3" maxlength="400" required placeholder="e.g. Multiple fire trucks and an ambulance on W Taylor Run Pkwy near Quaker Ln, around 3:40pm"></textarea>
+        <div class="modal-row">
+          <label for="report-loc">Near (optional street / intersection)</label>
+          <input id="report-loc" type="text" maxlength="120" placeholder="e.g. Duke St & Quaker Ln" />
+        </div>
+        <input type="text" name="website" id="report-website" class="hp" tabindex="-1" autocomplete="off" />
+        <div class="modal-actions">
+          <button type="button" id="report-cancel" class="btn">Cancel</button>
+          <button type="submit" class="btn btn-accent">Post report</button>
+        </div>
+        <p id="report-status" class="modal-status"></p>
+      </form>
+    </div>
+  </div>
+
+  <script src="vendor/leaflet.js"></script>
+  <script src="vendor/leaflet-heat.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

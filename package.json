@@ -1,0 +1,20 @@
+{
+  "name": "alx-watch",
+  "version": "1.0.0",
+  "private": true,
+  "description": "What's happening in Alexandria, VA - free serverless incident aggregator",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute alx-watch-db --file=migrations/0001_init.sql",
+    "deploy:site": "wrangler pages deploy site --project-name alx-watch"
+  },
+  "dependencies": {
+    "fast-xml-parser": "^4.5.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.0.0",
+    "typescript": "^5.6.3",
+    "wrangler": "^4.0.0"
+  }
+}

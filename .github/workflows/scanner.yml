@@ -1,0 +1,59 @@
+name: scanner-bot
+
+# Runs the PulsePoint + OpenMHz scanner bot on a schedule and pushes
+# fresh events into the ALX Watch worker.
+#
+# IMPORTANT: GitHub Actions is free for PUBLIC repositories (unlimited
+# minutes). For private repos the free allowance is 2000 min/month, which
+# this 5-minute schedule would exhaust - in that case raise the interval
+# (e.g. every 30 minutes) or make the repo public. The repo contains no
+# secrets - keys live in GitHub Actions secrets.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: scanner-bot
+  cancel-in-progress: false
+
+jobs:
+  scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('bot/requirements.txt') }}
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-chromium
+
+      - name: Cache Whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-tiny.en
+
+      - name: Install dependencies
+        run: |
+          pip install -r bot/requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Run scanner bot
+        env:
+          INGEST_URL: ${{ secrets.INGEST_URL }}
+          INGEST_KEY: ${{ secrets.INGEST_KEY }}
+        run: python bot/bot.py
