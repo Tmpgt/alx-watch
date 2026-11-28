@@ -31,16 +31,55 @@ import tempfile
 import time
 import urllib.request
 
+# PyAV 19+ (the only version with Python 3.14 wheels) removed the
+# `metadata_errors` keyword that faster-whisper still passes to av.open().
+# Drop it so transcription works on new PyAV / Python 3.14.
+def _patch_av_open():
+    import av
+    if getattr(av, "_alx_patched", False):
+        return
+    _orig = av.open
+
+    def _open(*args, **kwargs):
+        kwargs.pop("metadata_errors", None)
+        return _orig(*args, **kwargs)
+
+    av.open = _open
+    av._alx_patched = True
+
+
+_patch_av_open()
+
 INGEST_URL = (os.environ.get("INGEST_URL") or "").rstrip("/")
 INGEST_KEY = os.environ.get("INGEST_KEY") or ""
 OPENMHZ_SYSTEM = os.environ.get("OPENMHZ_SYSTEM") or "alex"
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL") or "tiny.en"
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL") or "base.en"
 
 if not INGEST_URL or not INGEST_KEY:
     print("INGEST_URL and INGEST_KEY are required", file=sys.stderr)
     sys.exit(2)
 
 events: list[dict] = []
+
+# Remember which call IDs we've already transcribed, so each 5-minute run only
+# transcribes genuinely new dispatch audio (big CPU savings).
+SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_calls.json")
+
+
+def _load_seen():
+    try:
+        with open(SEEN_FILE) as f:
+            return set(json.load(f))
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _save_seen(seen):
+    try:
+        with open(SEEN_FILE, "w") as f:
+            json.dump(sorted(seen)[-2000:], f)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def post_events():
@@ -50,12 +89,23 @@ def post_events():
     req = urllib.request.Request(
         INGEST_URL + "/api/ingest",
         data=body,
-        headers={"Content-Type": "application/json", "X-Ingest-Key": INGEST_KEY},
+        headers={
+            "Content-Type": "application/json",
+            "X-Ingest-Key": INGEST_KEY,
+            # Cloudflare's browser-integrity check 1010-blocks the default
+            # "Python-urllib" user agent, so send a real one.
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+        },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
-        res = json.loads(r.read())
-    print(f"ingest: posted {len(events)} events, {res.get('created', 0)} new")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            res = json.loads(r.read())
+        print(f"ingest: posted {len(events)} events, {res.get('created', 0)} new")
+    except urllib.error.HTTPError as e:
+        print(f"ingest: HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
+    except Exception as e:  # noqa: BLE001
+        print(f"ingest: error: {e}")
     n = len(events)
     events.clear()
     return n
@@ -119,20 +169,36 @@ def _severity_for(text: str, category: str) -> str:
 # OpenMHz: talkgroups + calls from page context, audio via direct HTTP
 # ----------------------------------------------------------------------------
 
-# Fire ops: AFD dispatch/response/tac/inc/cmd. Police: APD 1 (main dispatch).
-# Sheriff: ASO Dispatch.
-INTEREST_RE = re.compile(
-    r"^(AFD.*(disp|response|tac|inc|cmd)|APD 1\b|ASO Disp\b)", re.I
-)
+# Fire ops: AFD dispatch/response. Police: APD 1 (main dispatch). Sheriff: ASO Dispatch.
+# (The API pads alpha/description with leading spaces, so we strip before matching.)
+INTEREST_RE = re.compile(r"^(AFD.*(disp|response)|APD 1\b|ASO Disp\b)", re.I)
 
 
 def fetch_openmhz(page, model) -> int:
     n = 0
+    captured: dict = {}
+
+    def on_response(resp):
+        # Capture the data the app itself fetches to render the page. The app's
+        # own requests carry the challenge cookie, so this is more reliable than
+        # issuing our own fetches (which Cloudflare flags and re-challenges).
+        if "api.openmhz.com" not in resp.url or resp.status != 200:
+            return
+        try:
+            body = resp.json()
+        except Exception:  # noqa: BLE001
+            return
+        if "/talkgroups" in resp.url and isinstance(body.get("talkgroups"), dict):
+            captured["talkgroups"] = body["talkgroups"]
+        elif "/calls" in resp.url and isinstance(body.get("calls"), list):
+            captured["calls"] = body["calls"]
+
     try:
         print(f"openmhz: loading system/{OPENMHZ_SYSTEM} ...")
+        page.on("response", on_response)
         page.goto(f"https://openmhz.com/system/{OPENMHZ_SYSTEM}",
                   wait_until="domcontentloaded", timeout=45000)
-        # Wait until the challenge has resolved and the app has rendered calls.
+        # Wait until the challenge resolves and the app renders its call table.
         try:
             page.wait_for_function(
                 "document.body && document.body.innerText.includes('Dispatch')",
@@ -140,121 +206,107 @@ def fetch_openmhz(page, model) -> int:
             )
         except Exception:  # noqa: BLE001
             page.wait_for_timeout(8000)
+        # Wait for BOTH calls and talkgroups to be captured (the app fetches
+        # calls first, then talkgroups, then re-fetches calls).
+        for _ in range(12):
+            if captured.get("calls") is not None and captured.get("talkgroups") is not None:
+                break
+            page.wait_for_timeout(1200)
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:  # noqa: BLE001
+            pass
 
-        tgs = page.evaluate(
-            "async (sys) => {"
-            "  for (let i = 0; i < 3; i++) {"
-            "    try { const r = await fetch('https://api.openmhz.com/' + sys + '/talkgroups', {credentials:'include'});"
-            "          if (r.ok) return (await r.json()).talkgroups || {};"
-            "    } catch(e) {}"
-            "    await new Promise(res => setTimeout(res, 2500));"
-            "  }"
-            "  return {__error: 'challenge'};"
-            "}",
-            OPENMHZ_SYSTEM,
-        )
-        if isinstance(tgs, dict) and "__error" in tgs:
-            print(f"openmhz: talkgroups fetch failed with {tgs['__error']}")
-            return 0
-        if not isinstance(tgs, dict):
-            print("openmhz: unexpected talkgroups shape")
-            return 0
+    tgs = captured.get("talkgroups") or {}
+    calls = captured.get("calls") or []
+    if not isinstance(tgs, dict) or not tgs:
+        print("openmhz: no talkgroups captured")
+        return 0
 
-        interest = set()
-        for num, info in tgs.items():
-            if not isinstance(info, dict):
+    interest = set()
+    for num, info in tgs.items():
+        if not isinstance(info, dict):
+            continue
+        alpha = " ".join(str(x).strip() for x in (info.get("alpha"), info.get("description")) if x)
+        if INTEREST_RE.search(alpha):
+            interest.add(str(num))
+    print(f"openmhz: {len(interest)} dispatch talkgroups of interest: {sorted(interest)}")
+    if not interest:
+        return 0
+
+    picked = [c for c in calls if isinstance(c, dict) and str(c.get("talkgroupNum")) in interest]
+    picked.sort(key=lambda c: str(c.get("time") or ""))
+    print(f"openmhz: {len(calls)} recent calls, {len(picked)} on dispatch talkgroups")
+
+    seen_calls = _load_seen()
+    for c in picked[:12]:
+        call_id = str(c.get("_id") or "")
+        if call_id and call_id in seen_calls:
+            continue
+        tg_num = str(c.get("talkgroupNum") or "")
+        info = tgs.get(tg_num, {})
+        tg_label = " ".join(str(x) for x in (info.get("alpha"), info.get("description")) if x).strip() or f"TG {tg_num}"
+
+        audio_url = c.get("url") or ""
+        if not audio_url:
+            continue
+        if audio_url.startswith("/"):
+            audio_url = "https://api.openmhz.com" + audio_url
+
+        # media*.openmhz.com serves the audio with no bot challenge.
+        tmp = os.path.join(tempfile.gettempdir(), f"alx_{call_id}.m4a")
+        try:
+            req = urllib.request.Request(audio_url, headers={"User-Agent": "ALXWatch/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                audio = r.read()
+            if len(audio) < 2000:
                 continue
-            alpha = " ".join(str(x) for x in (info.get("alpha"), info.get("description")) if x)
-            if INTEREST_RE.search(alpha):
-                interest.add(str(num))
-        print(f"openmhz: {len(interest)} dispatch talkgroups of interest: {sorted(interest)}")
-        if not interest:
-            return 0
+            with open(tmp, "wb") as f:
+                f.write(audio)
+        except Exception as e:  # noqa: BLE001
+            print(f"openmhz: download failed {call_id}: {e}")
+            continue
 
-        calls = page.evaluate(
-            "async (sys) => {"
-            "  for (let i = 0; i < 3; i++) {"
-            "    try { const r = await fetch('https://api.openmhz.com/' + sys + '/calls?time=900', {credentials:'include'});"
-            "          if (r.ok) return (await r.json()).calls || [];"
-            "    } catch(e) {}"
-            "    await new Promise(res => setTimeout(res, 2500));"
-            "  }"
-            "  return {__error: 'challenge'};"
-            "}",
-            OPENMHZ_SYSTEM,
-        )
-        if isinstance(calls, dict) and "__error" in calls:
-            print(f"openmhz: calls fetch failed with {calls['__error']}")
-            return 0
-
-        picked = [c for c in calls if isinstance(c, dict) and str(c.get("talkgroupNum")) in interest]
-        picked.sort(key=lambda c: str(c.get("time") or ""))
-        print(f"openmhz: {len(calls)} recent calls, {len(picked)} on dispatch talkgroups")
-
-        for c in picked[:12]:
-            call_id = str(c.get("_id") or "")
-            tg_num = str(c.get("talkgroupNum") or "")
-            info = tgs.get(tg_num, {})
-            tg_label = " ".join(str(x) for x in (info.get("alpha"), info.get("description")) if x).strip() or f"TG {tg_num}"
-
-            audio_url = c.get("url") or ""
-            if not audio_url:
-                continue
-            if audio_url.startswith("/"):
-                audio_url = "https://api.openmhz.com" + audio_url
-
-            # media*.openmhz.com serves the audio with no bot challenge.
-            tmp = os.path.join(tempfile.gettempdir(), f"alx_{call_id}.m4a")
+        try:
+            segments, _info = model.transcribe(tmp, language="en", vad_filter=True, beam_size=1)
+            text = " ".join(s.text.strip() for s in segments).strip()
+        except Exception as e:  # noqa: BLE001
+            print(f"openmhz: transcribe failed {call_id}: {e}")
+            continue
+        finally:
             try:
-                req = urllib.request.Request(audio_url, headers={"User-Agent": "ALXWatch/1.0"})
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    audio = r.read()
-                if len(audio) < 2000:
-                    continue
-                with open(tmp, "wb") as f:
-                    f.write(audio)
-            except Exception as e:  # noqa: BLE001
-                print(f"openmhz: download failed {call_id}: {e}")
-                continue
+                os.remove(tmp)
+            except OSError:
+                pass
 
-            try:
-                segments, _info = model.transcribe(tmp, language="en", vad_filter=True, beam_size=1)
-                text = " ".join(s.text.strip() for s in segments).strip()
-            except Exception as e:  # noqa: BLE001
-                print(f"openmhz: transcribe failed {call_id}: {e}")
-                continue
-            finally:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+        if len(text) < 12:
+            seen_calls.add(call_id)
+            continue
 
-            if len(text) < 12:
-                continue
+        m = ADDRESS_RE.search(text)
+        addr = m.group(1) if m else ""
+        category = _category_for(text)
+        severity = _severity_for(text, category)
+        ts = _parse_time(c.get("time"))
 
-            m = ADDRESS_RE.search(text)
-            addr = m.group(1) if m else ""
-            category = _category_for(text)
-            severity = _severity_for(text, category)
-            ts = _parse_time(c.get("time"))
-
-            add_event({
-                "source": "openmhz",
-                "sourceLabel": "Scanner (OpenMHz)",
-                "externalId": f"om:{call_id}",
-                "title": (text[:220] + ("…" if len(text) > 220 else "")),
-                "summary": f"Scanner dispatch audio transcript ({tg_label}). Auto-transcribed - may contain errors.",
-                "address": addr,
-                "occurredAt": ts,
-                "active": True,
-                "category": category,
-                "severity": severity,
-                "extra": {"callId": call_id, "talkgroup": tg_num, "talkgroupLabel": tg_label, "duration": c.get("len")},
-            })
-            n += 1
-        print(f"openmhz: {n} transcribed events")
-    except Exception as e:  # noqa: BLE001
-        print(f"openmhz: error: {e}")
+        add_event({
+            "source": "openmhz",
+            "sourceLabel": "Scanner (OpenMHz)",
+            "externalId": f"om:{call_id}",
+            "title": (text[:220] + ("…" if len(text) > 220 else "")),
+            "summary": f"Scanner dispatch audio transcript ({tg_label}). Auto-transcribed - may contain errors.",
+            "address": addr,
+            "occurredAt": ts,
+            "active": True,
+            "category": category,
+            "severity": severity,
+            "extra": {"callId": call_id, "talkgroup": tg_num, "talkgroupLabel": tg_label, "duration": c.get("len")},
+        })
+        seen_calls.add(call_id)
+        n += 1
+    _save_seen(seen_calls)
+    print(f"openmhz: {n} transcribed events")
     return n
 
 
@@ -267,14 +319,16 @@ def page_json_fetch(page, url: str):
     AwsWafIntegration (which signs requests so they pass the AWS WAF challenge)."""
     js = (
         "async (url) => {"
-        "  const waf = window.AwsWafIntegration;"
-        "  const run = (waf && typeof waf.fetch === 'function')"
-        "    ? waf.fetch(url, {method:'GET'})"
-        "    : fetch(url, {credentials:'include'});"
-        "  const r = await run;"
-        "  if (!r.ok) { const b = await r.text(); return {__error: r.status, __body: b.slice(0, 300)}; }"
-        "  const txt = await r.text();"
-        "  try { return JSON.parse(txt); } catch { return {__error:'json', __body: txt.slice(0, 300)}; }"
+        "  try {"
+        "    const waf = window.AwsWafIntegration;"
+        "    const run = (waf && typeof waf.fetch === 'function')"
+        "      ? waf.fetch(url, {method:'GET'})"
+        "      : fetch(url, {credentials:'include'});"
+        "    const r = await run;"
+        "    if (!r.ok) { const b = await r.text(); return {__error: r.status, __body: b.slice(0, 300)}; }"
+        "    const txt = await r.text();"
+        "    try { return JSON.parse(txt); } catch { return {__error:'json', __body: txt.slice(0, 300)}; }"
+        "  } catch(e) { return {__error: 'fetch', __body: String(e).slice(0, 200)}; }"
         "}"
     )
     return page.evaluate(js, url)
@@ -411,12 +465,18 @@ def main():
         page = ctx.new_page()
 
         # OpenMHz is the reliable, high-value half - do it first.
-        fetch_openmhz(page, model)
-        post_events()
+        try:
+            fetch_openmhz(page, model)
+            post_events()
+        except Exception as e:  # noqa: BLE001
+            print(f"openmhz: fatal error: {e}")
 
         # PulsePoint is best-effort (WAF + possible backend availability).
-        fetch_pulsepoint(page)
-        post_events()
+        try:
+            fetch_pulsepoint(page)
+            post_events()
+        except Exception as e:  # noqa: BLE001
+            print(f"pulsepoint: fatal error: {e}")
 
         browser.close()
 
