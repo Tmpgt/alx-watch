@@ -7,6 +7,9 @@
 // - Leave "" when the site is served by the same origin as the worker.
 // - Or set it to your workers.dev URL, e.g. "https://alx-watch.YOURSUB.workers.dev"
 // - Or override at runtime:  https://yoursite.pages.dev/?api=https://...
+// API base URL. The site is served from the same origin as the Worker, so the
+// default is relative. Set this to an absolute URL only if you host the site
+// separately from the API (or pass ?api=... on the URL).
 const DEFAULT_API = "";
 const API_BASE = new URLSearchParams(location.search).get("api") ?? DEFAULT_API;
 

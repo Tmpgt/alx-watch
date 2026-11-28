@@ -54,7 +54,7 @@ export const ACTIVE_TTL: Record<string, number> = {
   va511: 25 * 60,
   nws: 30 * 60,
   adsb: 20 * 60,
-  community: 3 * 3600,
+  community: 90 * 60,
   pulsepoint: 30 * 60,
   openmhz: 30 * 60,
   rss: 14 * 3600,

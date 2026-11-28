@@ -73,16 +73,23 @@ def add_event(ev: dict):
 # ----------------------------------------------------------------------------
 
 def page_json_fetch(page, url: str):
-    """Fetch JSON from inside the page context (shares cookies/TLS of the
-    real browser, which is what lets us past the WAF/challenge)."""
+    """Fetch JSON from inside the page context. Prefers the page's
+    AwsWafIntegration (which signs requests so they pass the AWS WAF challenge);
+    falls back to a plain credentialed fetch (for Cloudflare-challenged sites,
+    where the browser's own cookies are what matter)."""
     js = (
-        "async () => {"
-        f"  const r = await fetch({json.dumps(url)}, {{credentials:'include'}});"
-        "  if (!r.ok) return {__error: r.status};"
-        "  return await r.json();"
+        "async (url) => {"
+        "  const waf = window.AwsWafIntegration;"
+        "  const run = (waf && typeof waf.fetch === 'function')"
+        "    ? waf.fetch(url, {method:'GET'})"
+        "    : fetch(url, {credentials:'include'});"
+        "  const r = await run;"
+        "  if (!r.ok) { const b = await r.text(); return {__error: r.status, __body: b.slice(0, 300)}; }"
+        "  const txt = await r.text();"
+        "  try { return JSON.parse(txt); } catch { return {__error:'json', __body: txt.slice(0, 300)}; }"
         "}"
     )
-    return page.evaluate(js)
+    return page.evaluate(js, url)
 
 
 def fetch_pulsepoint(page) -> int:
