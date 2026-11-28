@@ -14,6 +14,8 @@ function stripHtml(s: string): string {
     .replace(/&amp;/g, "&")
     .replace(/&#8217;|&rsquo;/g, "'")
     .replace(/&#8220;|&#8221;|&ldquo;|&rdquo;/g, '"')
+    .replace(/�\?/g, "'") // mojibake curly apostrophe from some feeds (e.g. The Zebra)
+    .replace(/�/g, "'")
     .replace(/\s+/g, " ")
     .trim();
 }

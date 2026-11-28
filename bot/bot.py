@@ -3,15 +3,15 @@ ALX Watch scanner bot (optional)
 
 Runs on a GitHub Actions schedule and feeds the ALX Watch Cloudflare Worker:
 
-  1. PulsePoint  - live Fire/EMS dispatch for the Alexandria (VA) fire agency.
-                   The PulsePoint API sits behind an AWS WAF JS challenge, so we
-                   drive a real headless Chromium browser (which passes the
-                   challenge) and fetch the API from inside the page context.
+  1. OpenMHz     - per-call radio audio archives for Alexandria's trunked
+                   system ("alex"). Fire/EMS + main police dispatch calls are
+                   downloaded and transcribed locally with faster-whisper;
+                   street addresses are parsed out of the transcript.
 
-  2. OpenMHz     - per-call radio audio archives for the "alex" trunked system.
-                   New fire/EMS dispatch calls are downloaded and transcribed
-                   locally with faster-whisper, addresses are parsed out of the
-                   transcript, and the result is posted as an event.
+  2. PulsePoint  - live Fire/EMS dispatch for Alexandria FD. The API sits
+                   behind an AWS WAF JS challenge, so we drive a real headless
+                   Chromium browser (which passes the challenge) and fetch the
+                   API from inside the page context via AwsWafIntegration.
 
 Everything is best-effort: any failure in one part does not stop the rest.
 
@@ -23,7 +23,6 @@ Env vars:
   WHISPER_MODEL     default "tiny.en" (tiny.en / base.en / small.en)
 """
 
-import base64
 import json
 import os
 import re
@@ -68,138 +67,8 @@ def add_event(ev: dict):
         post_events()
 
 
-# ----------------------------------------------------------------------------
-# PulsePoint via headless Chromium
-# ----------------------------------------------------------------------------
-
-def page_json_fetch(page, url: str):
-    """Fetch JSON from inside the page context. Prefers the page's
-    AwsWafIntegration (which signs requests so they pass the AWS WAF challenge);
-    falls back to a plain credentialed fetch (for Cloudflare-challenged sites,
-    where the browser's own cookies are what matter)."""
-    js = (
-        "async (url) => {"
-        "  const waf = window.AwsWafIntegration;"
-        "  const run = (waf && typeof waf.fetch === 'function')"
-        "    ? waf.fetch(url, {method:'GET'})"
-        "    : fetch(url, {credentials:'include'});"
-        "  const r = await run;"
-        "  if (!r.ok) { const b = await r.text(); return {__error: r.status, __body: b.slice(0, 300)}; }"
-        "  const txt = await r.text();"
-        "  try { return JSON.parse(txt); } catch { return {__error:'json', __body: txt.slice(0, 300)}; }"
-        "}"
-    )
-    return page.evaluate(js, url)
-
-
-def fetch_pulsepoint(page) -> int:
-    n = 0
-    try:
-        print("pulsepoint: loading web.pulsepoint.org ...")
-        page.goto("https://web.pulsepoint.org/", wait_until="domcontentloaded", timeout=45000)
-        # AWS WAF JS challenge resolves itself within a few seconds.
-        page.wait_for_timeout(6000)
-
-        agencies = page_json_fetch(page, "https://api.pulsepoint.org/v1/webapp?resource=agencies")
-        if isinstance(agencies, dict) and "__error" in agencies:
-            print(f"pulsepoint: agencies fetch failed with {agencies['__error']}")
-            return 0
-
-        agency_id = os.environ.get("PULSEPOINT_AGENCY")
-        if not agency_id:
-            blob = json.dumps(agencies).lower()
-            for a in _as_list(agencies):
-                if not isinstance(a, dict):
-                    continue
-                s = json.dumps(a).lower()
-                if "alexandria" in s and "fire" in s and "va" in s:
-                    for key in ("agencyid", "agency_id", "id", "agency", "key", "agencykey"):
-                        if a.get(key):
-                            agency_id = str(a[key])
-                            break
-                    if agency_id:
-                        print(f"pulsepoint: detected agency {agency_id} ({a.get('agencyname') or a.get('name')})")
-                        break
-            if not agency_id and "alexandria" in blob:
-                print("pulsepoint: alexandria appears in agency list but fire agency not matched; "
-                      "set PULSEPOINT_AGENCY manually")
-                return 0
-        if not agency_id:
-            print("pulsepoint: no agency id found")
-            return 0
-
-        data = page_json_fetch(
-            page,
-            f"https://api.pulsepoint.org/v1/webapp?resource=incidents&agencyid={agency_id}",
-        )
-        if isinstance(data, dict) and "__error" in data:
-            print(f"pulsepoint: incidents fetch failed with {data['__error']}")
-            return 0
-
-        inc = data.get("incidents", data) if isinstance(data, dict) else {}
-        active = inc.get("active") or []
-        recent = inc.get("recent") or []
-
-        seen = set()
-        for kind, lst in (("active", active), ("recent", recent)):
-            for c in lst[:30]:
-                if not isinstance(c, dict):
-                    continue
-                num = str(c.get("incidentNumber") or c.get("incident_number") or c.get("id") or "")
-                if not num or num in seen:
-                    continue
-                seen.add(num)
-
-                calltype = c.get("callType") or {}
-                if isinstance(calltype, dict):
-                    type_desc = calltype.get("description") or calltype.get("name") or calltype.get("category") or "Incident"
-                else:
-                    type_desc = str(calltype or "Incident")
-                addr = c.get("address") or c.get("fullAddress") or ""
-                lat = c.get("lat")
-                lon = c.get("lon") or c.get("lng")
-                ts = _parse_time(c.get("receivedTime") or c.get("received_time") or c.get("updatedTime"))
-                disp = c.get("determinant") or c.get("agencyIncidentCallType") or ""
-                units = [u.get("id") for u in (c.get("units") or []) if isinstance(u, dict) and u.get("id")]
-
-                title = f"{type_desc}"
-                if addr:
-                    title += f" — {addr}"
-                if units:
-                    title += f" [{', '.join(units[:4])}]"
-
-                add_event({
-                    "source": "pulsepoint",
-                    "sourceLabel": "PulsePoint (AFD)",
-                    "externalId": f"pp:{num}",
-                    "title": title[:280],
-                    "summary": f"Live Fire/EMS dispatch: {type_desc}{(' — ' + disp) if disp else ''}.",
-                    "address": str(addr)[:200],
-                    "lat": lat if isinstance(lat, (int, float)) else None,
-                    "lon": lon if isinstance(lon, (int, float)) else None,
-                    "occurredAt": ts,
-                    "active": kind == "active",
-                    "category": _category_for(type_desc),
-                    "extra": {"incidentNumber": num, "units": units, "determinant": str(disp)},
-                })
-                n += 1
-        print(f"pulsepoint: {len(active)} active, {len(recent)} recent -> {n} events")
-    except Exception as e:  # noqa: BLE001
-        print(f"pulsepoint: error: {e}")
-    return n
-
-
-def _as_list(x):
-    if isinstance(x, list):
-        return x
-    if isinstance(x, dict):
-        for k in ("agencies", "data", "items", "results"):
-            if isinstance(x.get(k), list):
-                return x[k]
-    return []
-
-
 def _parse_time(t):
+    """Parse an ISO-8601 string (or fall back to now)."""
     if not t:
         return int(time.time())
     try:
@@ -209,7 +78,7 @@ def _parse_time(t):
 
 
 # ----------------------------------------------------------------------------
-# OpenMHz scanner audio -> whisper transcription
+# Classification / address parsing
 # ----------------------------------------------------------------------------
 
 ADDRESS_RE = re.compile(
@@ -223,7 +92,6 @@ FIRE_KW = re.compile(r"\b(fire|smoke|burning|flames|alarm|hazmat|gas leak|explos
 MEDICAL_KW = re.compile(r"\b(cardiac arrest|cpr|unconscious|overdose|seizure|stroke|breathing|fall|medical|ems|medic|injury|injured)\b", re.I)
 POLICE_KW = re.compile(r"\b(shooting|shots fired|stabbing|robbery|assault|burglary|pursuit|suspect|gun)\b", re.I)
 TRAFFIC_KW = re.compile(r"\b(crash|accident|collision|vehicle|overturned|entrapment)\b", re.I)
-DISPATCH_TG = re.compile(r"dispatch|fire|ems|rescue|medic", re.I)
 
 
 def _category_for(text: str) -> str:
@@ -247,86 +115,113 @@ def _severity_for(text: str, category: str) -> str:
     return "moderate"
 
 
-def fetch_openmhz(page) -> int:
+# ----------------------------------------------------------------------------
+# OpenMHz: talkgroups + calls from page context, audio via direct HTTP
+# ----------------------------------------------------------------------------
+
+# Fire ops: AFD dispatch/response/tac/inc/cmd. Police: APD 1 (main dispatch).
+# Sheriff: ASO Dispatch.
+INTEREST_RE = re.compile(
+    r"^(AFD.*(disp|response|tac|inc|cmd)|APD 1\b|ASO Disp\b)", re.I
+)
+
+
+def fetch_openmhz(page, model) -> int:
     n = 0
     try:
         print(f"openmhz: loading system/{OPENMHZ_SYSTEM} ...")
-        page.goto(f"https://openmhz.com/system/{OPENMHZ_SYSTEM}", wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(7000)  # let any Cloudflare challenge resolve
+        page.goto(f"https://openmhz.com/system/{OPENMHZ_SYSTEM}",
+                  wait_until="domcontentloaded", timeout=45000)
+        # Wait until the challenge has resolved and the app has rendered calls.
+        try:
+            page.wait_for_function(
+                "document.body && document.body.innerText.includes('Dispatch')",
+                timeout=30000,
+            )
+        except Exception:  # noqa: BLE001
+            page.wait_for_timeout(8000)
 
-        tgs = page_json_fetch(page, f"https://api.openmhz.com/{OPENMHZ_SYSTEM}/talkgroups")
+        tgs = page.evaluate(
+            "async (sys) => {"
+            "  for (let i = 0; i < 3; i++) {"
+            "    try { const r = await fetch('https://api.openmhz.com/' + sys + '/talkgroups', {credentials:'include'});"
+            "          if (r.ok) return (await r.json()).talkgroups || {};"
+            "    } catch(e) {}"
+            "    await new Promise(res => setTimeout(res, 2500));"
+            "  }"
+            "  return {__error: 'challenge'};"
+            "}",
+            OPENMHZ_SYSTEM,
+        )
         if isinstance(tgs, dict) and "__error" in tgs:
             print(f"openmhz: talkgroups fetch failed with {tgs['__error']}")
             return 0
-        tg_info = {}
-        for t in _as_list(tgs):
-            if isinstance(t, dict):
-                tg_info[str(t.get("talkgroup") or t.get("id"))] = t
+        if not isinstance(tgs, dict):
+            print("openmhz: unexpected talkgroups shape")
+            return 0
 
-        calls = page_json_fetch(page, f"https://api.openmhz.com/{OPENMHZ_SYSTEM}/calls?time=900")
+        interest = set()
+        for num, info in tgs.items():
+            if not isinstance(info, dict):
+                continue
+            alpha = " ".join(str(x) for x in (info.get("alpha"), info.get("description")) if x)
+            if INTEREST_RE.search(alpha):
+                interest.add(str(num))
+        print(f"openmhz: {len(interest)} dispatch talkgroups of interest: {sorted(interest)}")
+        if not interest:
+            return 0
+
+        calls = page.evaluate(
+            "async (sys) => {"
+            "  for (let i = 0; i < 3; i++) {"
+            "    try { const r = await fetch('https://api.openmhz.com/' + sys + '/calls?time=900', {credentials:'include'});"
+            "          if (r.ok) return (await r.json()).calls || [];"
+            "    } catch(e) {}"
+            "    await new Promise(res => setTimeout(res, 2500));"
+            "  }"
+            "  return {__error: 'challenge'};"
+            "}",
+            OPENMHZ_SYSTEM,
+        )
         if isinstance(calls, dict) and "__error" in calls:
             print(f"openmhz: calls fetch failed with {calls['__error']}")
             return 0
-        call_list = calls.get("calls") if isinstance(calls, dict) else _as_list(calls)
-        if not call_list:
-            print("openmhz: no recent calls")
-            return 0
 
-        # interest = fire/EMS/police dispatch talkgroups only
-        interesting = []
-        for c in call_list[:40]:
-            if not isinstance(c, dict):
-                continue
-            tg = str(c.get("talkgroup") or "")
-            info = tg_info.get(tg, {})
-            desc = " ".join(str(x) for x in (
-                info.get("alpha_tag"), info.get("description"), info.get("group"), c.get("talkgroup_alpha_tag"), c.get("talkgroup_description")
-            ) if x)
-            if DISPATCH_TG.search(desc):
-                interesting.append((c, info, desc))
-        print(f"openmhz: {len(call_list)} calls, {len(interesting)} dispatch-related")
+        picked = [c for c in calls if isinstance(c, dict) and str(c.get("talkgroupNum")) in interest]
+        picked.sort(key=lambda c: str(c.get("time") or ""))
+        print(f"openmhz: {len(calls)} recent calls, {len(picked)} on dispatch talkgroups")
 
-        import importlib
-        fw = importlib.import_module("faster_whisper")
-        model = fw.WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        for c in picked[:12]:
+            call_id = str(c.get("_id") or "")
+            tg_num = str(c.get("talkgroupNum") or "")
+            info = tgs.get(tg_num, {})
+            tg_label = " ".join(str(x) for x in (info.get("alpha"), info.get("description")) if x).strip() or f"TG {tg_num}"
 
-        for c, info, desc in interesting[:10]:
-            st = int(c.get("start_time") or 0)
-            tg = str(c.get("talkgroup") or "")
-            call_id = c.get("_id") or f"{st}-{tg}"
-
-            audio_url = c.get("audio") or c.get("audio_url")
+            audio_url = c.get("url") or ""
             if not audio_url:
-                audio_url = f"https://api.openmhz.com/{OPENMHZ_SYSTEM}/audio/{st}-{tg}.m4a"
-            if not audio_url.startswith("http"):
+                continue
+            if audio_url.startswith("/"):
                 audio_url = "https://api.openmhz.com" + audio_url
 
-            b64 = page.evaluate(
-                "async (u) => {"
-                "  try { const r = await fetch(u, {credentials:'include'});"
-                "        if (!r.ok) return null;"
-                "        const b = await r.arrayBuffer();"
-                "        let s=''; const x=new Uint8Array(b);"
-                "        for (let i=0;i<x.length;i+=8192) s+=String.fromCharCode.apply(null, x.subarray(i, i+8192));"
-                "        return btoa(s); } catch(e){ return null; }"
-                "}",
-                audio_url,
-            )
-            if not b64:
-                continue
-
-            audio = base64.b64decode(b64)
-            if len(audio) < 2000:
-                continue
-
+            # media*.openmhz.com serves the audio with no bot challenge.
             tmp = os.path.join(tempfile.gettempdir(), f"alx_{call_id}.m4a")
-            with open(tmp, "wb") as f:
-                f.write(audio)
             try:
-                segments, info_ = model.transcribe(tmp, language="en", vad_filter=True, beam_size=1)
+                req = urllib.request.Request(audio_url, headers={"User-Agent": "ALXWatch/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    audio = r.read()
+                if len(audio) < 2000:
+                    continue
+                with open(tmp, "wb") as f:
+                    f.write(audio)
+            except Exception as e:  # noqa: BLE001
+                print(f"openmhz: download failed {call_id}: {e}")
+                continue
+
+            try:
+                segments, _info = model.transcribe(tmp, language="en", vad_filter=True, beam_size=1)
                 text = " ".join(s.text.strip() for s in segments).strip()
             except Exception as e:  # noqa: BLE001
-                print(f"openmhz: transcribe failed for {call_id}: {e}")
+                print(f"openmhz: transcribe failed {call_id}: {e}")
                 continue
             finally:
                 try:
@@ -338,10 +233,10 @@ def fetch_openmhz(page) -> int:
                 continue
 
             m = ADDRESS_RE.search(text)
-            addr = " ".join(w.capitalize() if w.isupper() else w for w in m.group(1).split()) if m else ""
+            addr = m.group(1) if m else ""
             category = _category_for(text)
             severity = _severity_for(text, category)
-            tg_label = (info.get("alpha_tag") or desc or f"TG {tg}")[:60]
+            ts = _parse_time(c.get("time"))
 
             add_event({
                 "source": "openmhz",
@@ -350,11 +245,11 @@ def fetch_openmhz(page) -> int:
                 "title": (text[:220] + ("…" if len(text) > 220 else "")),
                 "summary": f"Scanner dispatch audio transcript ({tg_label}). Auto-transcribed - may contain errors.",
                 "address": addr,
-                "occurredAt": st,
+                "occurredAt": ts,
                 "active": True,
                 "category": category,
                 "severity": severity,
-                "extra": {"callId": call_id, "talkgroup": tg, "talkgroupLabel": tg_label, "duration": c.get("call_length")},
+                "extra": {"callId": call_id, "talkgroup": tg_num, "talkgroupLabel": tg_label, "duration": c.get("len")},
             })
             n += 1
         print(f"openmhz: {n} transcribed events")
@@ -364,11 +259,145 @@ def fetch_openmhz(page) -> int:
 
 
 # ----------------------------------------------------------------------------
+# PulsePoint via headless Chromium
+# ----------------------------------------------------------------------------
+
+def page_json_fetch(page, url: str):
+    """Fetch JSON from inside the page context. Prefers the page's
+    AwsWafIntegration (which signs requests so they pass the AWS WAF challenge)."""
+    js = (
+        "async (url) => {"
+        "  const waf = window.AwsWafIntegration;"
+        "  const run = (waf && typeof waf.fetch === 'function')"
+        "    ? waf.fetch(url, {method:'GET'})"
+        "    : fetch(url, {credentials:'include'});"
+        "  const r = await run;"
+        "  if (!r.ok) { const b = await r.text(); return {__error: r.status, __body: b.slice(0, 300)}; }"
+        "  const txt = await r.text();"
+        "  try { return JSON.parse(txt); } catch { return {__error:'json', __body: txt.slice(0, 300)}; }"
+        "}"
+    )
+    return page.evaluate(js, url)
+
+
+def _as_list(x):
+    if isinstance(x, list):
+        return x
+    if isinstance(x, dict):
+        for k in ("agencies", "data", "items", "results"):
+            if isinstance(x.get(k), list):
+                return x[k]
+    return []
+
+
+def fetch_pulsepoint(page) -> int:
+    n = 0
+    try:
+        print("pulsepoint: loading web.pulsepoint.org ...")
+        page.goto("https://web.pulsepoint.org/", wait_until="domcontentloaded", timeout=45000)
+        # Wait for the AWS WAF challenge to resolve and the app to render.
+        try:
+            page.wait_for_function(
+                "document.body && document.body.innerText.length > 150",
+                timeout=30000,
+            )
+        except Exception:  # noqa: BLE001
+            page.wait_for_timeout(8000)
+
+        agency_id = os.environ.get("PULSEPOINT_AGENCY")
+        if not agency_id:
+            agencies = page_json_fetch(page, "https://api.pulsepoint.org/v1/webapp?resource=agencies")
+            if isinstance(agencies, dict) and "__error" in agencies:
+                print(f"pulsepoint: agencies unavailable ({agencies.get('__body') or agencies['__error']})")
+                return 0
+            for a in _as_list(agencies):
+                if not isinstance(a, dict):
+                    continue
+                s = json.dumps(a).lower()
+                if "alexandria" in s and "fire" in s and "va" in s:
+                    for key in ("agencyid", "agency_id", "id", "agency", "key", "agencykey"):
+                        if a.get(key):
+                            agency_id = str(a[key])
+                            break
+                    if agency_id:
+                        print(f"pulsepoint: detected agency {agency_id} "
+                              f"({a.get('agencyname') or a.get('name') or a.get('description')})")
+                        break
+        if not agency_id:
+            print("pulsepoint: no agency id; set PULSEPOINT_AGENCY manually")
+            return 0
+
+        data = page_json_fetch(
+            page,
+            f"https://api.pulsepoint.org/v1/webapp?resource=incidents&agencyid={agency_id}",
+        )
+        if isinstance(data, dict) and "__error" in data:
+            print(f"pulsepoint: incidents unavailable ({data.get('__body') or data['__error']})")
+            return 0
+
+        inc = data.get("incidents", data) if isinstance(data, dict) else {}
+        active = inc.get("active") or []
+        recent = inc.get("recent") or []
+
+        seen = set()
+        for kind, lst in (("active", active), ("recent", recent)):
+            for c in (lst or [])[:30]:
+                if not isinstance(c, dict):
+                    continue
+                num = str(c.get("incidentNumber") or c.get("incident_number") or c.get("id") or "")
+                if not num or num in seen:
+                    continue
+                seen.add(num)
+
+                calltype = c.get("callType") or {}
+                type_desc = (
+                    calltype.get("description") or calltype.get("name")
+                    or calltype.get("category") or "Incident"
+                ) if isinstance(calltype, dict) else str(calltype or "Incident")
+                addr = c.get("address") or c.get("fullAddress") or ""
+                lat = c.get("lat")
+                lon = c.get("lon") or c.get("lng")
+                ts = _parse_time(c.get("receivedTime") or c.get("received_time") or c.get("updatedTime"))
+                disp = c.get("determinant") or c.get("agencyIncidentCallType") or ""
+                units = [u.get("id") for u in (c.get("units") or []) if isinstance(u, dict) and u.get("id")]
+
+                title = str(type_desc)
+                if addr:
+                    title += f" — {addr}"
+                if units:
+                    title += f" [{', '.join(units[:4])}]"
+
+                add_event({
+                    "source": "pulsepoint",
+                    "sourceLabel": "PulsePoint (AFD)",
+                    "externalId": f"pp:{num}",
+                    "title": title[:280],
+                    "summary": f"Live Fire/EMS dispatch: {type_desc}{(' — ' + str(disp)) if disp else ''}.",
+                    "address": str(addr)[:200],
+                    "lat": lat if isinstance(lat, (int, float)) else None,
+                    "lon": lon if isinstance(lon, (int, float)) else None,
+                    "occurredAt": ts,
+                    "active": kind == "active",
+                    "category": _category_for(type_desc),
+                    "extra": {"incidentNumber": num, "units": units, "determinant": str(disp)},
+                })
+                n += 1
+        print(f"pulsepoint: {len(active)} active, {len(recent)} recent -> {n} events")
+    except Exception as e:  # noqa: BLE001
+        print(f"pulsepoint: error: {e}")
+    return n
+
+
+# ----------------------------------------------------------------------------
 # main
 # ----------------------------------------------------------------------------
 
 def main():
     from playwright.sync_api import sync_playwright
+    from faster_whisper import WhisperModel
+
+    t0 = time.time()
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -381,11 +410,12 @@ def main():
         )
         page = ctx.new_page()
 
-        t0 = time.time()
-        fetch_pulsepoint(page)
+        # OpenMHz is the reliable, high-value half - do it first.
+        fetch_openmhz(page, model)
         post_events()
-        if time.time() - t0 < 240:  # keep within the workflow budget
-            fetch_openmhz(page)
+
+        # PulsePoint is best-effort (WAF + possible backend availability).
+        fetch_pulsepoint(page)
         post_events()
 
         browser.close()
